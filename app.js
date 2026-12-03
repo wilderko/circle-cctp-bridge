@@ -64,6 +64,7 @@ const ROUTES = {
   usdc_eth_arc: usdcRoute(1, 5042, true),
   usdc_eth_av: usdcRoute(1, 43114, true),
   usdc_arc_eth: usdcRoute(5042, 1, false),
+  eurc_eth_arc: cctpxRoute(EURC, "EURC", 6, 1, 5042, false),
   eurc_arc_eth: cctpxRoute(EURC, "EURC", 6, 5042, 1, false),
   cirbtc_eth_arc: cctpxRoute(CIRBTC, "cirBTC", 8, 1, 5042, true),
   cirbtc_arc_eth: cctpxRoute(CIRBTC, "cirBTC", 8, 5042, 1, false),
