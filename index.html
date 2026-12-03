@@ -3,18 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self'; connect-src https://iris-api.circle.com https://ethereum-rpc.publicnode.com https://rpc.mainnet.arc.io https://api.avax.network; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self'; connect-src https://iris-api.circle.com https://ethereum-rpc.publicnode.com https://rpc.mainnet.arc.io https://api.avax.network https://optimism-rpc.publicnode.com; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'">
 <meta name="referrer" content="no-referrer">
 <title>Circle CCTP Bridge</title>
 <link rel="stylesheet" href="style.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/ethers/6.13.2/ethers.umd.min.js"
         integrity="sha512-f+t6//rz3Iy3hp1CiwtsigYtyWuGk7bf6xl2RTOPvmyMIfTQJ4iy6Lg1dah1bsLQ9SLideJGicgmOkBsBXP1aA=="
         crossorigin="anonymous" referrerpolicy="no-referrer"></script>
-<script src="app.js?v=2026-12-03" defer></script>
+<script src="app.js?v=2026-12-03b" defer></script>
 </head>
 <body>
 <h1>Circle CCTP Bridge</h1>
-<p class="sub">Move USDC, EURC, cirBTC and WETH between Arc, Ethereum and Avalanche through Circle's own contracts. Circle charges no protocol fee for standard transfers. You pay only gas.</p>
+<p class="sub">Move USDC, EURC, cirBTC and WETH between Arc, Ethereum, Avalanche and Optimism through Circle's own contracts, and USDT between Ethereum and Optimism through Tether's USDT0. Neither charges a protocol fee for standard transfers. You pay only gas.</p>
 
 <div class="card">
   <div class="row">
@@ -25,6 +25,10 @@
       <option value="usdc_eth_arc">USDC: Ethereum → Arc</option>
       <option value="usdc_eth_av">USDC: Ethereum → Avalanche</option>
       <option value="usdc_arc_eth">USDC: Arc → Ethereum</option>
+      <option value="usdc_op_eth">USDC: Optimism → Ethereum</option>
+      <option value="usdc_eth_op">USDC: Ethereum → Optimism</option>
+      <option value="usdt_eth_op">USDT: Ethereum → Optimism (USDT0)</option>
+      <option value="usdt_op_eth">USDT: Optimism → Ethereum (USDT0)</option>
       <option value="eurc_eth_arc">EURC: Ethereum → Arc</option>
       <option value="eurc_arc_eth">EURC: Arc → Ethereum</option>
       <option value="cirbtc_eth_arc">cirBTC: Ethereum → Arc</option>
@@ -46,7 +50,7 @@
     <div id="abList"></div>
     <p class="muted">The address book is stored only in this browser (localStorage).</p>
   </details>
-  <div class="row"><label><input id="fast" type="checkbox"> Fast transfer (only from Ethereum, small fee)</label></div>
+  <div class="row"><label><input id="fast" type="checkbox"> Fast transfer (only from Ethereum or Optimism, small fee)</label></div>
   <div class="row"><label><input id="selfMint" type="checkbox"> I sign the mint on the destination network myself (no forwarding fee, needs a little gas there)</label></div>
 </div>
 
@@ -62,7 +66,7 @@
 
 <div class="card">
   <h2>Finish a pending transfer</h2>
-  <p class="muted">If you closed this page before the mint on the destination network, pick the same route above, connect your wallet and paste the hash of the transfer transaction on the source network.</p>
+  <p class="muted">If you closed this page before the mint on the destination network, pick the same route above, connect your wallet and paste the hash of the transfer transaction on the source network. USDT routes do not need this: LayerZero delivers them by itself.</p>
   <input id="resumeHash" type="text" placeholder="0x… transaction hash on the source network" autocomplete="off" spellcheck="false">
   <div class="row"><button id="resume" disabled>Finish mint</button></div>
 </div>
