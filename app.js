@@ -8,7 +8,7 @@ if (window.top !== window.self) {
 
 const { ethers } = window;
 
-// Circle contracts (same address on Ethereum, Arc and Avalanche), see developers.circle.com
+// Circle contracts (same address on Ethereum, Arc, Avalanche and Optimism), see developers.circle.com
 const CCTS = "0x431871229103b780868f8C6BB820cd16ECf942BC";               // CrossChainTokenService (non-USDC tokens)
 const TOKEN_MESSENGER_V2 = "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"; // CCTP V2 for USDC
 const TOKEN_MINTER_V2 = "0xfd78EE919681417d192449715b2594ab58f5D002";
@@ -19,7 +19,7 @@ const USDC_GAS_RESERVE = 1_000000n;   // on Arc USDC is also the gas token, so 1
 const usdcReserve = (r) => (r.src.chainId === 5042 ? USDC_GAS_RESERVE : 0n);
 const MAX_USDC_FEE_BPS = 20;           // refuse if Circle ever asks more than 0.2 % for a USDC transfer
 // Above these fees (in the source chain's gas token, 18 decimals everywhere) the page asks for confirmation.
-const FEE_CONFIRM = { 1: ethers.parseEther("0.003"), 5042: ethers.parseEther("3"), 43114: ethers.parseEther("0.2") };
+const FEE_CONFIRM = { 1: ethers.parseEther("0.003"), 10: ethers.parseEther("0.003"), 5042: ethers.parseEther("3"), 43114: ethers.parseEther("0.2") };
 
 const CHAINS = {
   1: { name: "Ethereum", hex: "0x1", rpc: "https://ethereum-rpc.publicnode.com", native: "ETH", explorer: "https://etherscan.io/tx/" },
@@ -29,14 +29,20 @@ const CHAINS = {
   43114: { name: "Avalanche", hex: "0xa86a", rpc: "https://api.avax.network/ext/bc/C/rpc", native: "AVAX", explorer: "https://snowtrace.io/tx/",
           add: { chainId: "0xa86a", chainName: "Avalanche C-Chain", rpcUrls: ["https://api.avax.network/ext/bc/C/rpc"],
                  nativeCurrency: { name: "AVAX", symbol: "AVAX", decimals: 18 }, blockExplorerUrls: ["https://snowtrace.io"] } },
+  10: { name: "Optimism", hex: "0xa", rpc: "https://optimism-rpc.publicnode.com", native: "ETH", explorer: "https://optimistic.etherscan.io/tx/",
+        add: { chainId: "0xa", chainName: "OP Mainnet", rpcUrls: ["https://mainnet.optimism.io"],
+               nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, blockExplorerUrls: ["https://optimistic.etherscan.io"] } },
 };
 
 const USDC = {
   1: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
   5042: "0x3600000000000000000000000000000000000000",   // ERC-20 interface of native USDC on Arc
   43114: "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E",  // native USDC, not the bridged USDC.e
+  10: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",     // native USDC, not the bridged USDC.e
 };
-const DOMAIN = { 1: 0, 43114: 1, 5042: 26 };
+const DOMAIN = { 1: 0, 10: 2, 43114: 1, 5042: 26 };
+// A standard transfer from these chains waits ~15–20 min for finality; from Arc and Avalanche it takes seconds.
+const SLOW_FINALITY = new Set([1, 10]);
 const usdcRoute = (src, dst, defaultFast) => ({
   kind: "usdc", symbol: "USDC", decimals: 6,
   src: { chainId: src, domain: DOMAIN[src], token: USDC[src] },
@@ -58,12 +64,36 @@ const cctpxRoute = (t, symbol, decimals, src, dst, defaultFast) => ({
   defaultFast, defaultSelfMint: true,
 });
 
+// USDT between Ethereum and Optimism goes through Tether's USDT0 (a LayerZero OFT), see docs.usdt0.to.
+// On Ethereum the OFT adapter locks USDT, on Optimism the OFT mints and burns USD₮0. No USDT0 fee,
+// only LayerZero's fee in ETH on the source network. LayerZero delivers on the destination itself.
+const LZ_ENDPOINT_V2 = "0x1a44076050125825900e736c501f859c50fE728c";   // same address on Ethereum and Optimism
+const USDT0 = {
+  1: { eid: 30101, token: "0xdAC17F958D2ee523a2206206994597C13D831ec7", oft: "0x6C96dE32CEa08842dcc4058c14d3aaAD7Fa41dee" },
+  10: { eid: 30111, token: "0x01bFF41798a0BcF287b996046Ca68b395DbC1071", oft: "0xF03b4d9AC1D5d1E7c4cEf54C2A313b9fe051A0aD" },
+};
+const LEGACY_USDT_OP = "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58";   // old bridged USDT on Optimism, not USDT0
+const MAX_USDT0_FEE_BPS = 5;           // USDT0 takes nothing today; refuse if it ever keeps more than 0.05 %
+const LZ_SCAN = "https://layerzeroscan.com/tx/";
+const usdt0Route = (src, dst) => ({
+  kind: "usdt0", symbol: "USDT", decimals: 6,
+  src: { chainId: src, ...USDT0[src] },
+  dst: { chainId: dst, ...USDT0[dst] },
+  tokenManager: USDT0[src].oft,        // spender for approve
+  needsApproval: src === 1,            // the Ethereum adapter pulls USDT, the Optimism OFT burns USD₮0 directly
+  defaultFast: false, defaultSelfMint: false,
+});
+
 const ROUTES = {
   usdc_av_arc: usdcRoute(43114, 5042, false),
   usdc_av_eth: usdcRoute(43114, 1, false),
   usdc_eth_arc: usdcRoute(1, 5042, true),
   usdc_eth_av: usdcRoute(1, 43114, true),
   usdc_arc_eth: usdcRoute(5042, 1, false),
+  usdc_op_eth: usdcRoute(10, 1, false),
+  usdc_eth_op: usdcRoute(1, 10, false),
+  usdt_eth_op: usdt0Route(1, 10),
+  usdt_op_eth: usdt0Route(10, 1),
   eurc_eth_arc: cctpxRoute(EURC, "EURC", 6, 1, 5042, false),
   eurc_arc_eth: cctpxRoute(EURC, "EURC", 6, 5042, 1, false),
   cirbtc_eth_arc: cctpxRoute(CIRBTC, "cirBTC", 8, 1, 5042, true),
@@ -72,10 +102,12 @@ const ROUTES = {
   weth_arc_eth: cctpxRoute(WETH, "WETH", 18, 5042, 1, false),
 };
 
-// Tokens and Circle contracts must never be a recipient: tokens sent there are lost.
+// Tokens and bridge contracts must never be a recipient: tokens sent there are lost.
 const NOT_A_RECIPIENT = new Set([CCTS, TOKEN_MESSENGER_V2, TOKEN_MINTER_V2, MESSAGE_TRANSMITTER,
   ...Object.values(USDC), WETH[1], WETH[5042], CIRBTC[1], CIRBTC[5042], EURC[1], EURC[5042],
-  WETH.manager, CIRBTC.manager, EURC.manager, ethers.ZeroAddress].map((a) => a.toLowerCase()));
+  WETH.manager, CIRBTC.manager, EURC.manager,
+  ...Object.values(USDT0).flatMap((u) => [u.token, u.oft]), LEGACY_USDT_OP, LZ_ENDPOINT_V2,
+  ethers.ZeroAddress].map((a) => a.toLowerCase()));
 
 const MESSENGER = [
   "function localMinter() view returns (address)",
@@ -90,6 +122,16 @@ const SERVICE = [
   "function resolveTokenManager(bytes32) view returns (address)",
   "function resolveTokenAddress(bytes32) view returns (address)",
   "function crossChainTransfer(bytes32 tokenId, uint256 amount, uint32 destinationDomain, bytes destinationAddress, bytes32 destinationCaller, uint32 minFinalityThreshold, (bytes signedQuote, address refundAddress) claim, bool autoExecuteHookData, bytes hookData) payable",
+];
+const SEND_PARAM = "(uint32 dstEid, bytes32 to, uint256 amountLD, uint256 minAmountLD, bytes extraOptions, bytes composeMsg, bytes oftCmd)";
+const OFT = [
+  "function token() view returns (address)",
+  "function endpoint() view returns (address)",
+  "function peers(uint32 eid) view returns (bytes32)",
+  "function approvalRequired() view returns (bool)",
+  `function quoteOFT(${SEND_PARAM} sendParam) view returns ((uint256 minAmountLD, uint256 maxAmountLD) limit, (int256 feeAmountLD, string description)[] fees, (uint256 amountSentLD, uint256 amountReceivedLD) receipt)`,
+  `function quoteSend(${SEND_PARAM} sendParam, bool payInLzToken) view returns ((uint256 nativeFee, uint256 lzTokenFee))`,
+  `function send(${SEND_PARAM} sendParam, (uint256 nativeFee, uint256 lzTokenFee) fee, address refundAddress) payable returns ((bytes32 guid, uint64 nonce, (uint256 nativeFee, uint256 lzTokenFee) fee), (uint256 amountSentLD, uint256 amountReceivedLD))`,
 ];
 
 let provider, signer, me, quote, quotedFor;
@@ -112,8 +154,8 @@ function applyButtons() {
   for (const id of BUTTONS) $(id).disabled = busy || !want[id];
   for (const id of ["route", "rcpt", "amt", "resumeHash"]) $(id).disabled = busy;
   const r = route();
-  $("selfMint").disabled = busy || r.kind === "usdc";
-  $("fast").disabled = busy || (r.kind === "usdc" && r.src.chainId !== 1);
+  $("selfMint").disabled = busy || r.kind !== "cctpx";
+  $("fast").disabled = busy || r.kind === "usdt0" || (r.kind === "usdc" && !SLOW_FINALITY.has(r.src.chainId));
   for (const b of document.querySelectorAll("#abList button")) b.disabled = busy;
 }
 async function run(fn) {
@@ -183,7 +225,7 @@ $("abAdd").onclick = () => {
   if (busy) return;
   let a;
   try { a = ethers.getAddress($("abAddr").value.trim()); } catch { log("ERROR: not a valid address (check the checksum)."); return; }
-  if (NOT_A_RECIPIENT.has(a.toLowerCase())) { log("ERROR: this is a token or Circle contract, not a wallet. Tokens sent there are lost."); return; }
+  if (NOT_A_RECIPIENT.has(a.toLowerCase())) { log("ERROR: this is a token or bridge contract, not a wallet. Tokens sent there are lost."); return; }
   const label = cleanLabel($("abLabel").value);
   if (badLabel(label)) { log("ERROR: enter a short label with letters or digits only (no addresses, not \"wallet\")."); return; }
   if (book.some((e) => e.address.toLowerCase() === a.toLowerCase())) { log("This address is already in the address book."); return; }
@@ -222,6 +264,14 @@ function showRoute() {
     line("Approve for Circle TokenMessengerV2 ", { code: TOKEN_MESSENGER_V2 }, ", sent with depositForBurn. " +
       `You sign the mint on ${CHAINS[r.dst.chainId].name} yourself` +
       (r.src.chainId === 5042 ? ". 1 USDC always stays on Arc for gas." : ` (needs a little ${CHAINS[r.dst.chainId].native} for gas).`));
+  } else if (r.kind === "usdt0") {
+    const src = CHAINS[r.src.chainId], dst = CHAINS[r.dst.chainId];
+    line(...(r.needsApproval
+      ? ["Approve for Tether's USDT0 adapter ", { code: r.src.oft }, ", which locks the USDT and sends it"]
+      : ["Sent with Tether's USDT0 contract ", { code: r.src.oft }, ", which burns the USD₮0 (no approval needed)"]),
+      `. LayerZero delivers it on ${dst.name} by itself, you sign nothing there. The LayerZero fee is paid in ${src.native} on ${src.name}.`);
+    if (r.dst.chainId === 10) line("It arrives as USD₮0 (USDT0), Tether's official USDT on Optimism.");
+    else line("Only USD₮0 (USDT0). The old bridged USDT on Optimism ", { code: LEGACY_USDT_OP }, " cannot use this route.");
   } else {
     line("Approve for Circle TokenManager ", { code: r.tokenManager }, ", sent with CrossChainTokenService ", { code: CCTS },
       `. Any fee is paid in ${CHAINS[r.src.chainId].native} on ${CHAINS[r.src.chainId].name}.`);
@@ -280,10 +330,12 @@ onClick("connect", async () => {
   const r = route();
   await window.ethereum.request({ method: "eth_requestAccounts" });
   await ensureChain(r.src.chainId);
-  // verify Circle's contracts on-chain before anything else
+  // verify the bridge contracts on-chain before anything else
   if (r.kind === "usdc") {
     const lm = await new ethers.Contract(TOKEN_MESSENGER_V2, MESSENGER, provider).localMinter();
     if (lm.toLowerCase() !== TOKEN_MINTER_V2.toLowerCase()) throw new Error("TokenMessengerV2 check failed: " + lm);
+  } else if (r.kind === "usdt0") {
+    await verifyUsdt0(r);
   } else {
     const svc = new ethers.Contract(CCTS, SERVICE, provider);
     const tm = await svc.resolveTokenManager(r.tokenId);
@@ -295,10 +347,34 @@ onClick("connect", async () => {
   const bal = await refreshBalances();
   const reserve = r.kind === "usdc" ? usdcReserve(r) : 0n;
   $("amt").value = ethers.formatUnits(bal > reserve ? bal - reserve : 0n, r.decimals);
-  setBtn("quote", true); setBtn("resume", true); setBtn("wrap", !!r.canWrap);
+  setBtn("quote", true); setBtn("resume", r.kind !== "usdt0"); setBtn("wrap", !!r.canWrap);
   setBtn("approve", false); setBtn("send", false);
-  log(`Connected on ${CHAINS[r.src.chainId].name} as ${me}. Circle contracts verified.`);
+  log(`Connected on ${CHAINS[r.src.chainId].name} as ${me}. ${r.kind === "usdt0" ? "USDT0" : "Circle"} contracts verified.`);
+  if (r.kind === "usdt0" && r.src.chainId === 10) {
+    const old = await new ethers.Contract(LEGACY_USDT_OP, ERC20, provider).balanceOf(me);
+    if (old > 0n) log(`Note: this wallet also holds ${ethers.formatUnits(old, 6)} of the old bridged USDT (${LEGACY_USDT_OP}). USDT0 cannot move it. Swap it to USD₮0 on Optimism first.`);
+  }
 });
+
+// Checks both USDT0 contracts against the addresses in the code, that they use the LayerZero endpoint,
+// and that each one accepts only the other as its peer for this route.
+async function verifyUsdt0(r) {
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  const peer = (a) => ethers.zeroPadValue(a, 32);
+  const src = new ethers.Contract(r.src.oft, OFT, provider);
+  const dst = new ethers.Contract(r.dst.oft, OFT, new ethers.JsonRpcProvider(CHAINS[r.dst.chainId].rpc));
+  const [token, endpoint, toPeer, approval, dstToken, dstEndpoint, backPeer] = await Promise.all([
+    src.token(), src.endpoint(), src.peers(r.dst.eid), src.approvalRequired(),
+    dst.token(), dst.endpoint(), dst.peers(r.src.eid)]);
+  const where = CHAINS[r.src.chainId].name, there = CHAINS[r.dst.chainId].name;
+  if (!same(token, r.src.token)) throw new Error(`USDT0 token check failed on ${where}: ${token}`);
+  if (!same(endpoint, LZ_ENDPOINT_V2)) throw new Error(`LayerZero endpoint check failed on ${where}: ${endpoint}`);
+  if (!same(toPeer, peer(r.dst.oft))) throw new Error(`USDT0 peer check failed on ${where}: ${toPeer}`);
+  if (approval !== r.needsApproval) throw new Error(`USDT0 approval check failed on ${where}.`);
+  if (!same(dstToken, r.dst.token)) throw new Error(`USDT0 token check failed on ${there}: ${dstToken}`);
+  if (!same(dstEndpoint, LZ_ENDPOINT_V2)) throw new Error(`LayerZero endpoint check failed on ${there}: ${dstEndpoint}`);
+  if (!same(backPeer, peer(r.src.oft))) throw new Error(`USDT0 peer check failed on ${there}: ${backPeer}`);
+}
 
 onClick("max", async () => {
   if (!me || !provider) throw new Error("Click 1. Connect wallet first.");
@@ -366,6 +442,14 @@ onClick("quote", async () => {
     quote = { usdc: true, maxFee };
     quotedFor = { key: $("route").value, amount, to: to.address, fast, selfMint: true };
     log(`Circle fee: at most ${ethers.formatUnits(maxFee, 6)} USDC (${fast ? "fast" : "standard"}, you sign the mint on ${CHAINS[r.dst.chainId].name}).`);
+  } else if (r.kind === "usdt0") {
+    const bal = await new ethers.Contract(r.src.token, ERC20, provider).balanceOf(me);
+    if (bal < amount) throw new Error("Not enough USDT.");
+    quote = await fetchUsdt0Quote(r, amount, to.address);
+    quotedFor = { key: $("route").value, amount, to: to.address, fast, selfMint };
+    const kept = amount - quote.received;
+    log(`LayerZero fee: ${ethers.formatEther(quote.nativeFee)} ${CHAINS[r.src.chainId].native}. USDT0 fee: ${kept === 0n ? "none" : ethers.formatUnits(kept, 6) + " USDT"}. ` +
+      `Arrives: ${ethers.formatUnits(quote.received, 6)} ${r.dst.chainId === 10 ? "USD₮0" : "USDT"} (the transfer reverts if less would arrive). Send fetches a fresh quote right before signing.`);
   } else {
     const bal = await new ethers.Contract(r.src.token, ERC20, provider).balanceOf(me);
     if (bal < amount) throw new Error(`Not enough ${r.symbol}.`);
@@ -374,6 +458,11 @@ onClick("quote", async () => {
     log(`Fee: ${ethers.formatEther(quote.feeTotalAmount)} ${CHAINS[r.src.chainId].native} (${fast ? "fast" : "standard"}, ${selfMint ? "you sign the mint" : "Circle mints for you"}). Send fetches a fresh quote right before signing.`);
   }
   log(`Recipient: ${to.address} on ${CHAINS[r.dst.chainId].name}${to.self ? "" : `  ← ${to.label}, a DIFFERENT address than the sender`}`);
+  if (r.kind === "usdt0" && !r.needsApproval) {
+    setBtn("approve", false); setBtn("send", true);
+    log("No approval needed, you can send.");
+    return;
+  }
   const allowance = await new ethers.Contract(r.src.token, ERC20, provider).allowance(me, r.tokenManager);
   setBtn("approve", allowance < amount);
   setBtn("send", allowance >= amount);
@@ -385,7 +474,15 @@ onClick("approve", async () => {
   await ensureChain(r.src.chainId);
   const amount = amountUnits();
   if (!quotedFor || quotedFor.amount !== amount || quotedFor.key !== $("route").value) throw new Error("Click 2. Get fee for this amount first.");
-  const tx = await new ethers.Contract(r.src.token, ERC20, signer).approve(r.tokenManager, amount);
+  const token = new ethers.Contract(r.src.token, ERC20, signer);
+  // USDT on Ethereum refuses to change a non-zero allowance to another non-zero value, so reset it to 0 first.
+  if (r.kind === "usdt0" && r.src.chainId === 1 && (await token.allowance(me, r.tokenManager)) > 0n) {
+    const reset = await token.approve(r.tokenManager, 0n);
+    log("USDT needs the old allowance reset to 0 first. Reset sent: " + CHAINS[r.src.chainId].explorer + reset.hash);
+    await reset.wait();
+    log("Reset confirmed. Now sign the approve for the amount.");
+  }
+  const tx = await token.approve(r.tokenManager, amount);
   log("Approve sent: " + CHAINS[r.src.chainId].explorer + tx.hash);
   await tx.wait();
   log("Approve confirmed. Now 4. Send (it fetches a fresh quote if needed).");
@@ -409,6 +506,23 @@ async function fetchCctpxQuote(r, amount, to, fast, selfMint) {
   return q;
 }
 
+// Asks the USDT0 contract how much arrives (its fee and per-transfer limits) and what LayerZero charges.
+async function fetchUsdt0Quote(r, amount, to) {
+  const oft = new ethers.Contract(r.src.oft, OFT, provider);
+  // dstEid, recipient as bytes32, amount, minimum to receive, then no extra options, compose message or command
+  const sendParam = [r.dst.eid, ethers.zeroPadValue(to, 32), amount, 0n, "0x", "0x", "0x"];
+  const { limit, receipt } = await oft.quoteOFT(sendParam);
+  if (amount < limit.minAmountLD || amount > limit.maxAmountLD)
+    throw new Error(`USDT0 accepts ${ethers.formatUnits(limit.minAmountLD, 6)} to ${ethers.formatUnits(limit.maxAmountLD, 6)} USDT per transfer.`);
+  const received = receipt.amountReceivedLD;
+  if (receipt.amountSentLD !== amount || received > amount || (amount - received) * 10000n > amount * BigInt(MAX_USDT0_FEE_BPS))
+    throw new Error(`USDT0's quote looks wrong (takes ${ethers.formatUnits(receipt.amountSentLD, 6)}, delivers ${ethers.formatUnits(received, 6)}). Refusing to send.`);
+  sendParam[3] = received;   // minAmountLD: the transfer reverts instead of delivering less
+  const fee = await oft.quoteSend(sendParam, false);
+  if (fee.lzTokenFee !== 0n) throw new Error("LayerZero asked for a fee in its own token. Refusing to send.");
+  return { usdt0: true, sendParam, received, nativeFee: fee.nativeFee };
+}
+
 // Circle returns the quote validity either as a time (TIMESTAMP) or as a block number (BLOCK_NUMBER)
 async function quoteValidity(q) {
   const e = q.expiry || {};
@@ -426,7 +540,7 @@ async function quoteValidity(q) {
 // Waits for Circle's attestation and signs receiveMessage on the destination network.
 // For a resumed transfer it gives up after 2 minutes if Circle does not know the hash.
 async function selfMintOnDestination(r, burnHash, resume = false) {
-  log("Waiting for Circle's attestation (a standard transfer from Ethereum takes ~15–20 min, from Arc or Avalanche seconds)...");
+  log("Waiting for Circle's attestation (a standard transfer from Ethereum or Optimism takes ~15–20 min, from Arc or Avalanche seconds)...");
   const url = `${IRIS}/v2/messages/${r.src.domain}?transactionHash=${burnHash}`;
   const started = Date.now();
   let msg;
@@ -477,7 +591,18 @@ onClick("send", async () => {
     throw new Error("Get the fee for this route, amount, recipient and mode first.");
   await checkArcReserve(r, amount);
   await confirmRecipient(r, to);
-  if (r.kind !== "usdc") {
+  if (r.kind === "usdt0") {
+    // LayerZero's fee follows gas prices, so ask again right before signing
+    const fresh = await fetchUsdt0Quote(r, amount, to.address);
+    if (fresh.received !== quote.received) throw new Error("The amount that arrives has changed. Click 2. Get fee and check it.");
+    const maxFee = quote.nativeFee * 3n / 2n + ethers.parseEther("0.0001");
+    if (fresh.nativeFee > maxFee) throw new Error(`The LayerZero fee jumped to ${ethers.formatEther(fresh.nativeFee)}. Click 2. Get fee and check it.`);
+    if (fresh.nativeFee > FEE_CONFIRM[r.src.chainId] &&
+        !window.confirm(`LayerZero's fee for this transfer is ${ethers.formatEther(fresh.nativeFee)} ${CHAINS[r.src.chainId].native}. Continue?`))
+      throw new Error("Cancelled.");
+    quote = fresh;
+    log(`Fresh LayerZero fee: ${ethers.formatEther(fresh.nativeFee)} ${CHAINS[r.src.chainId].native}. The page sends 10 % more as headroom, LayerZero refunds the unused part.`);
+  } else if (r.kind === "cctpx") {
     // a quote is only valid for a few blocks, so fetch a fresh one right before signing
     const fresh = await fetchCctpxQuote(r, amount, to.address, fast, selfMint);
     const v = await quoteValidity(fresh);
@@ -504,6 +629,10 @@ onClick("send", async () => {
       quote.maxFee,
       fast ? 1000 : 2000,                    // from Arc and Avalanche finality is near-instant anyway
     );
+  } else if (r.kind === "usdt0") {
+    const pay = quote.nativeFee + quote.nativeFee / 10n;   // headroom for a gas price change; the endpoint refunds the rest
+    const oft = new ethers.Contract(r.src.oft, OFT, signer);
+    tx = await oft.send(quote.sendParam, [pay, 0n], me, { value: pay });
   } else {
     const svc = new ethers.Contract(CCTS, SERVICE, signer);
     tx = await svc.crossChainTransfer(
@@ -519,23 +648,31 @@ onClick("send", async () => {
   quote = null; quotedFor = null;   // a quote is used only once
   setBtn("send", false);
   log("Transfer sent: " + CHAINS[r.src.chainId].explorer + tx.hash);
-  log(`Keep this hash. If you close the page, finish the transfer later with it: ${tx.hash}`);
-  $("resumeHash").value = tx.hash;
+  const lz = r.kind === "usdt0";
+  if (lz) {
+    log(`LayerZero delivers it by itself, closing the page does not stop it. Track it here: ${LZ_SCAN}${tx.hash}`);
+  } else {
+    log(`Keep this hash. If you close the page, finish the transfer later with it: ${tx.hash}`);
+    $("resumeHash").value = tx.hash;
+  }
   await tx.wait();
-  log(`Confirmed on ${CHAINS[r.src.chainId].name}. Waiting for the mint on ${CHAINS[r.dst.chainId].name} for ${fmtAddr(to.address)}...`);
+  log(`Confirmed on ${CHAINS[r.src.chainId].name}. Waiting for the ${lz ? "LayerZero delivery (usually a few minutes)" : "mint"} on ${CHAINS[r.dst.chainId].name} for ${fmtAddr(to.address)}...`);
   if (selfMint) await selfMintOnDestination(r, tx.hash);
   for (let i = 0; i < 180; i++) {
     await sleep(10000);
     const now = await destToken.balanceOf(to.address);
-    if (now > before) { log(`DONE: ${fmtAddr(to.address)} received ${ethers.formatUnits(now - before, r.decimals)} ${r.symbol} on ${CHAINS[r.dst.chainId].name}.`); return; }
+    if (now > before) { log(`DONE: ${fmtAddr(to.address)} received ${ethers.formatUnits(now - before, r.decimals)} ${lz && r.dst.chainId === 10 ? "USD₮0" : r.symbol} on ${CHAINS[r.dst.chainId].name}.`); return; }
   }
-  log(`The mint has not shown up yet (30 min). The transfer is not lost: check the hash ${tx.hash} on the explorer or use "Finish a pending transfer".`);
+  log(lz
+    ? `Nothing has arrived yet (30 min). The transfer is not lost: check its status at ${LZ_SCAN}${tx.hash}`
+    : `The mint has not shown up yet (30 min). The transfer is not lost: check the hash ${tx.hash} on the explorer or use "Finish a pending transfer".`);
 });
 
 onClick("resume", async () => {
   const r = route();
   const hash = $("resumeHash").value.trim();
   if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error("Paste a transaction hash (0x followed by 64 hex characters).");
+  if (r.kind === "usdt0") { log(`USDT transfers have no second step: LayerZero delivers them. Check the status at ${LZ_SCAN}${hash}`); return; }
   if (!me) throw new Error("Click 1. Connect wallet first.");
   try {
     await selfMintOnDestination(r, hash, true);
