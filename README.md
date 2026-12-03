@@ -22,7 +22,7 @@ Background: [How to live off a crypto loan, chapter 2.10](https://liberation.tra
 | USDC: Ethereum → Arc | CCTP V2 | ~15–20 min standard, or seconds with "fast" (small fee) |
 | USDC: Ethereum → Avalanche | CCTP V2 | ~15–20 min standard, or seconds with "fast" (small fee) |
 | USDC: Arc → Ethereum | CCTP V2 | seconds |
-| EURC: Ethereum → Arc | CCTPx | ~15–20 min standard, or faster with "fast" (new, not yet used with real funds) |
+| EURC: Ethereum → Arc | CCTPx | ~15–20 min standard, or faster with "fast" |
 | EURC: Arc → Ethereum | CCTPx | seconds to minutes |
 | cirBTC: Ethereum → Arc | CCTPx | ~15–20 min standard, or faster with "fast" |
 | cirBTC: Arc → Ethereum | CCTPx | seconds to minutes |
