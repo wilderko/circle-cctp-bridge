@@ -58,7 +58,7 @@ const CIRBTC = { tokenId: "0x3d26699fb5d40190fc3fa0dcbc1cd24e558355043c1997572ff
 const EURC = { tokenId: "0x6ca9e29fa53becc29becaf4a90b9ca7a995ad4d2234880da13ca38c657fb241c", manager: "0x8c27579e24f9f19d96724e19fc059dacd1469e10",
                1: "0x1aBaEA1f7C830bD89Acc67eC4af516284b1bC33c", 5042: "0xbEf5f6d51CB62b58e6A8f77868681825C6fe21c1" };
 const cctpxRoute = (t, symbol, decimals, src, dst, defaultFast) => ({
-  kind: "cctpx", symbol, decimals, tokenId: t.tokenId, tokenManager: t.manager,
+  kind: "cctpx", symbol, decimals, tokenId: t.tokenId, tokenManager: t.manager, circleToken: t !== WETH,
   src: { chainId: src, domain: DOMAIN[src], token: t[src] },
   dst: { chainId: dst, domain: DOMAIN[dst], token: t[dst] },
   defaultFast, defaultSelfMint: true,
@@ -139,7 +139,7 @@ const $ = (id) => document.getElementById(id);
 const log = (m) => { $("log").textContent += m + "\n"; };
 const route = () => ROUTES[$("route").value];
 const fmtAddr = (a) => a.slice(0, 6) + "…" + a.slice(-4);
-const errText = (e) => e.shortMessage || e.message || String(e);
+const errText = (e) => revertText(e) || e.shortMessage || e.message || String(e);
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
 // ---------------------------------------------------------------- one action at a time
@@ -245,6 +245,290 @@ function recipient() {
   return { address: ethers.getAddress(entry.address), self: false, label: entry.label };
 }
 
+// ---------------------------------------------------------------- transfer limits
+
+// Circle can change every limit at any time, so the page always reads them from the contracts.
+// USDC: TokenMinterV2 caps one burn. EURC, cirBTC and WETH: each token's TokenManager caps one transfer and
+// the net flow (|in - out|) per fixed time window, separately on each network. The minting side also needs
+// enough minter allowance (or, for a token that is locked rather than burned, enough locked tokens).
+const MINTER = [
+  "function burnLimitsPerMessage(address) view returns (uint256)",
+  "function getLocalToken(uint32 remoteDomain, bytes32 remoteToken) view returns (address)",
+  "function paused() view returns (bool)",
+];
+const MANAGER = [
+  "function maxTransferAmount() view returns (uint256)",
+  "function rateLimit() view returns (uint256)",
+  "function rateLimitWindow() view returns (uint256)",
+  "function rateLimitState() view returns (uint256 flowIn, uint256 flowOut, uint256 remainingInbound, uint256 remainingOutbound, uint256 epoch)",
+  "function tokenManagerType() view returns (uint8)",
+  "function paused() view returns (bool)",
+];
+const GUARDS = [
+  "function paused() view returns (bool)",
+  "function isSystemPaused() view returns (bool)",
+  "function isTrustedDomain(uint32) view returns (bool)",
+  "function remoteTokenMessengers(uint32) view returns (bytes32)",
+  "function getMinFeeAmount(uint256) view returns (uint256)",
+  "function denylistProvider() view returns (address)",
+  "function isDenylisted(address) view returns (bool)",
+  "function isBlacklisted(address) view returns (bool)",
+  "function minterAllowance(address) view returns (uint256)",
+  "function balanceOf(address) view returns (uint256)",
+];
+const LOCK_UNLOCK = 2n;                 // TokenManagerType: tokens are locked on this network, not burned
+const NO_LIMIT = ethers.MaxUint256;     // how the contracts write "unlimited"
+const minOf = (...v) => v.reduce((a, b) => (b < a ? b : a));
+
+// All reads of one network that start together go out as a single Multicall3 call. The public RPC on Arc
+// refuses bursts of requests, and this way all values also come from the same block.
+const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";   // same address on all four networks
+const MULTICALL = ["function aggregate3((address target, bool allowFailure, bytes callData)[] calls) view returns ((bool success, bytes returnData)[])"];
+function batchReader(chainId) {
+  const multicall = new ethers.Contract(MULTICALL3, MULTICALL, new ethers.JsonRpcProvider(CHAINS[chainId].rpc, chainId, { staticNetwork: true }));
+  let queue = [];
+  const flush = async () => {
+    const batch = queue; queue = [];
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const results = await multicall.aggregate3(batch.map((q) => [q.to, true, q.data]));
+        batch.forEach((q, i) => (results[i].success ? q.resolve(results[i].returnData) : q.reject(new Error(`A contract on ${CHAINS[chainId].name} did not answer (${q.to}).`))));
+        return;
+      } catch (e) {
+        if (attempt === 3) { batch.forEach((q) => q.reject(e)); return; }
+        await sleep(attempt * 1000);
+      }
+    }
+  };
+  return { call: ({ to, data }) => new Promise((resolve, reject) => {
+    if (!queue.length) setTimeout(flush, 0);
+    queue.push({ to, data, resolve, reject });
+  }) };
+}
+const readers = {};
+const reader = (chainId) => (readers[chainId] ??= batchReader(chainId));
+const at = (chainId, address, abi) => new ethers.Contract(address, abi, reader(chainId));
+
+// 1234567.5 -> "1,234,567.5"
+function fmtUnits(v, decimals) {
+  const [whole, frac] = ethers.formatUnits(v, decimals).split(".");
+  return whole.replace(/\B(?=(\d{3})+$)/g, ",") + (frac && frac !== "0" ? "." + frac : "");
+}
+// Windows are fixed (timestamp / window), not rolling, so every one ends at a known time.
+const windowEnd = (seconds) => new Date((Math.floor(Date.now() / 1000 / seconds) + 1) * seconds * 1000);
+const fmtTime = (d) => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const fmtWindow = (s) => (s % 3600 === 0 ? `${s / 3600} h` : `${Math.round(s / 60)} min`);
+
+// Everything the contracts enforce on this route that does not depend on the sender or the recipient.
+async function readLimits(r) {
+  const S = r.src.chainId, D = r.dst.chainId;
+  const from = CHAINS[S].name, to = CHAINS[D].name;
+  const blocked = [];   // reasons why no amount can be sent now
+  const stop = (bad, why) => { if (bad) blocked.push(why); };
+  const [srcMt, dstMt] = await Promise.all([S, D].map((c) => at(c, MESSAGE_TRANSMITTER, GUARDS).paused()));
+  stop(srcMt, `Circle has paused CCTP on ${from}.`);
+  stop(dstMt, `Circle has paused CCTP on ${to}.`);
+
+  if (r.kind === "usdc") {
+    const [perTransfer, srcPaused, srcToken, srcPeer, dstPaused, dstToken, dstPeer, mintable, minted, fastLeft] = await Promise.all([
+      at(S, TOKEN_MINTER_V2, MINTER).burnLimitsPerMessage(r.src.token),
+      at(S, TOKEN_MINTER_V2, MINTER).paused(),
+      at(S, r.src.token, GUARDS).paused(),
+      at(S, TOKEN_MESSENGER_V2, GUARDS).remoteTokenMessengers(r.dst.domain),
+      at(D, TOKEN_MINTER_V2, MINTER).paused(),
+      at(D, r.dst.token, GUARDS).paused(),
+      at(D, TOKEN_MESSENGER_V2, GUARDS).remoteTokenMessengers(r.src.domain),
+      at(D, r.dst.token, GUARDS).minterAllowance(TOKEN_MINTER_V2),
+      at(D, TOKEN_MINTER_V2, MINTER).getLocalToken(r.src.domain, ethers.zeroPadValue(r.src.token, 32)),
+      SLOW_FINALITY.has(S) ? readFastAllowance() : null,
+    ]);
+    stop(srcPaused || srcToken, `Circle has paused USDC burns on ${from}.`);
+    stop(dstPaused || dstToken, `Circle has paused USDC mints on ${to}.`);
+    stop(perTransfer === 0n || srcPeer === ethers.ZeroHash || dstPeer === ethers.ZeroHash ||
+      minted.toLowerCase() !== r.dst.token.toLowerCase(), `Circle has switched off USDC transfers from ${from} to ${to}.`);
+    return { blocked, perTransfer, mintable, fastLeft, readAt: new Date() };
+  }
+
+  const side = async (c, token, otherDomain) => {
+    const m = at(c, r.tokenManager, MANAGER), svc = at(c, CCTS, GUARDS);
+    const hasPause = r.circleToken || c !== 1;   // WETH on Ethereum is the plain WETH9 contract, it cannot be paused
+    const [max, limit, window, state, type, paused, svcPaused, sysPaused, trusted, tokenPaused] = await Promise.all([
+      m.maxTransferAmount(), m.rateLimit(), m.rateLimitWindow(), m.rateLimitState(), m.tokenManagerType(), m.paused(),
+      svc.paused(), svc.isSystemPaused(), svc.isTrustedDomain(otherDomain), hasPause ? at(c, token, GUARDS).paused() : false]);
+    stop(paused || svcPaused || sysPaused || tokenPaused, `Circle has paused ${r.symbol} transfers on ${CHAINS[c].name}.`);
+    stop(!trusted, `Circle has switched off ${r.symbol} transfers between ${from} and ${to}.`);
+    return { max, limit, window: Number(window), left: c === S ? state.remainingOutbound : state.remainingInbound, type };
+  };
+  const [src, dst] = await Promise.all([side(S, r.src.token, r.dst.domain), side(D, r.dst.token, r.src.domain)]);
+  const token = at(D, r.dst.token, GUARDS);
+  const locked = dst.type === LOCK_UNLOCK;
+  const mintable = locked ? await token.balanceOf(r.tokenManager)
+    : r.circleToken ? await token.minterAllowance(r.tokenManager) : NO_LIMIT;
+  return { blocked: [...new Set(blocked)], perTransfer: src.max, out: src, in: dst, mintable, locked, readAt: new Date() };
+}
+
+// USDC only: how much Circle will still deliver before finality. It is an API value, not a contract limit,
+// and running out only makes the transfer slower, so a failed request is ignored.
+async function readFastAllowance() {
+  try {
+    const res = await fetch(`${IRIS}/v2/fastBurn/USDC/allowance`);
+    const v = Number((await res.json()).allowance);
+    return res.ok && Number.isFinite(v) && v >= 0 ? BigInt(Math.floor(v)) * 1_000000n : null;
+  } catch { return null; }
+}
+
+// The most that can go through in one transfer right now.
+const sendableNow = (L) => minOf(L.perTransfer, L.mintable, L.out ? L.out.left : NO_LIMIT, L.in ? L.in.left : NO_LIMIT);
+
+// errors: the transfer would revert, or the tokens would be burned with no known time when they can be minted.
+// warnings: the transfer works, but it would arrive later.
+function judgeAmount(r, L, amount, fast) {
+  const errors = [...L.blocked], warnings = [];
+  const f = (v) => `${fmtUnits(v, r.decimals)} ${r.symbol}`;
+  const from = CHAINS[r.src.chainId].name, to = CHAINS[r.dst.chainId].name;
+  if (errors.length || amount <= 0n) return { errors, warnings };
+  if (L.perTransfer === 0n) errors.push(`Circle has set the ${r.symbol} transfer limit on ${from} to 0, so nothing can be sent now.`);
+  else if (amount > L.perTransfer) {
+    const n = (amount + L.perTransfer - 1n) / L.perTransfer;
+    errors.push(`The limit is ${f(L.perTransfer)} per transfer. Split it into ${n} transfers` +
+      (n === 2n ? `, for example ${fmtUnits(L.perTransfer, r.decimals)} + ${fmtUnits(amount - L.perTransfer, r.decimals)}.` : ` of at most ${f(L.perTransfer)}.`));
+  }
+  if (L.out && amount > L.out.left)
+    errors.push(`Only ${f(L.out.left)} can leave ${from} now. The limit resets at ${fmtTime(windowEnd(L.out.window))}.`);
+  if (amount > L.mintable)
+    errors.push(L.locked ? `Only ${f(L.mintable)} is available on ${to} to pay out this transfer.`
+      : `Circle can mint only ${f(L.mintable)} on ${to} until it raises its minting allowance.`);
+  // the room can be larger than the limit when more has left the destination than arrived there
+  if (L.in && amount > L.in.left && amount > L.in.limit) errors.push(`${to} accepts at most ${f(L.in.limit)} per ${fmtWindow(L.in.window)}.`);
+  else if (L.in && amount > L.in.left)
+    warnings.push(`Only ${f(L.in.left)} can arrive on ${to} now. The mint may fail until the limit resets at ${fmtTime(windowEnd(L.in.window))}. ` +
+      "The transfer would not be lost, you could finish it after that.");
+  if (fast && L.fastLeft != null && amount > L.fastLeft)
+    warnings.push(`Circle's allowance for fast transfers is down to ${f(L.fastLeft)}, so this one may take as long as a standard transfer.`);
+  return { errors, warnings };
+}
+
+let limits = null;        // last limits read for the selected route
+let limitsRun = 0;        // ignores answers that arrive after the route has changed
+
+async function refreshLimits(r = route()) {
+  const mine = ++limitsRun;
+  if (r.kind === "usdt0") { limits = null; renderLimits(); return null; }
+  try {
+    const L = await readLimits(r);
+    if (mine === limitsRun) { limits = L; renderLimits(); }
+    return L;
+  } catch (e) {
+    if (mine === limitsRun) { limits = null; renderLimits("Could not read the transfer limits. Get fee tries again."); }
+    throw new Error("Could not read the transfer limits from Circle's contracts, try again. " + errText(e));
+  }
+}
+const refreshLimitsQuietly = () => refreshLimits().catch(() => {});
+
+function renderLimits(problem) {
+  const r = route(), L = limits, box = $("limits");
+  box.textContent = "";
+  const line = (text) => { const d = document.createElement("div"); d.textContent = text; box.append(d); };
+  if (r.kind === "usdt0") line("USDT0 reports its own limits. They are checked when you click Get fee.");
+  else if (problem) line(problem);
+  else if (!L) line("Reading the transfer limits…");
+  else {
+    const f = (v) => (v === NO_LIMIT ? "no limit" : `${fmtUnits(v, r.decimals)} ${r.symbol}`);
+    const from = CHAINS[r.src.chainId].name, to = CHAINS[r.dst.chainId].name;
+    const flow = (x) => (x.limit === NO_LIMIT ? "no limit" : `${f(x.left)} (net limit ${fmtUnits(x.limit, r.decimals)} per ${fmtWindow(x.window)}, resets at ${fmtTime(windowEnd(x.window))})`);
+    line(`Limit per transfer: ${f(L.perTransfer)}`);
+    if (L.out) line(`Can leave ${from} now: ${flow(L.out)}`);
+    if (L.in) line(`Can arrive on ${to} now: ${flow(L.in)}`);
+    if (L.mintable !== NO_LIMIT) line(`${L.locked ? "Available" : "Circle can still mint"} on ${to}: ${f(L.mintable)}`);
+    if (L.fastLeft != null) line(`Fast transfer allowance left: ${f(L.fastLeft)}`);
+    line(`Read from Circle at ${fmtTime(L.readAt)}.`);
+  }
+  renderAmountCheck();
+}
+
+// Shows right under the amount whether it fits the limits.
+function renderAmountCheck() {
+  const r = route(), box = $("amtMsg"), text = $("amt").value.trim();
+  let errors = [], warnings = [];
+  let amount = 0n;
+  if (text) {
+    try { amount = ethers.parseUnits(text, r.decimals); if (amount < 0n) throw new Error(); }
+    catch { amount = 0n; errors = [`Enter a number with at most ${r.decimals} decimals, with a dot and no spaces.`]; }
+  }
+  if (!errors.length && limits) ({ errors, warnings } = judgeAmount(r, limits, amount, $("fast").checked));
+  box.textContent = [...errors.map((t) => "⛔ " + t), ...warnings.map((t) => "⚠️ " + t)].join("\n");
+  box.className = errors.length ? "error" : "warn";
+  $("amt").setAttribute("aria-invalid", String(errors.length > 0));
+}
+function setAmount(units, decimals) {
+  $("amt").value = ethers.formatUnits(units, decimals);
+  renderAmountCheck();
+}
+$("amt").oninput = renderAmountCheck;
+$("fast").onchange = renderAmountCheck;
+setInterval(() => { if (!busy && !document.hidden) refreshLimitsQuietly(); }, 60000);
+
+// Lowers a balance to what one transfer can carry now, and says so.
+function capToLimits(r, balance) {
+  if (!limits) return balance;
+  const cap = sendableNow(limits);
+  if (balance <= cap) return balance;
+  log(`The wallet holds ${fmtUnits(balance, r.decimals)} ${r.symbol}, but at most ${fmtUnits(cap, r.decimals)} ${r.symbol} fits in one transfer now.`);
+  return cap;
+}
+
+// Reads the limits again and refuses an amount that cannot go through. Returns the warnings.
+async function checkLimits(r, amount, to, fast) {
+  if (r.kind === "usdt0") return [];
+  const [L] = await Promise.all([refreshLimits(r), checkAccounts(r, to)]);
+  const { errors, warnings } = judgeAmount(r, L, amount, fast);
+  if (errors.length) throw new Error(errors.join(" "));
+  return warnings;
+}
+
+// Circle's contracts refuse a blocked sender on the source and a blocked recipient on the destination.
+// A blocked recipient is the worse case: the tokens would already be burned.
+async function checkAccounts(r, to) {
+  const listed = async (c, token, who) => {
+    const checks = [];
+    if (r.kind === "usdc" || r.circleToken) checks.push(at(c, token, GUARDS).isBlacklisted(who));
+    else if (c !== 1) checks.push(at(c, token, GUARDS).isDenylisted(who));
+    if (r.kind === "cctpx") checks.push(at(c, CCTS, GUARDS).denylistProvider().then((p) => at(c, p, GUARDS).isDenylisted(who)));
+    return (await Promise.all(checks)).some(Boolean);
+  };
+  const [sender, messenger, receiver] = await Promise.all([
+    listed(r.src.chainId, r.src.token, me),
+    r.kind === "usdc" ? at(r.src.chainId, TOKEN_MESSENGER_V2, GUARDS).isDenylisted(me) : false,
+    listed(r.dst.chainId, r.dst.token, to)]);
+  if (sender || messenger) throw new Error(`Circle has blocked the connected wallet on ${CHAINS[r.src.chainId].name}.`);
+  if (receiver) throw new Error(`Circle has blocked the recipient ${to} on ${CHAINS[r.dst.chainId].name}. The tokens could not be minted.`);
+}
+
+// Turns the contracts' custom errors into plain sentences. A limit can still be hit after the check,
+// for example when someone else's transfer uses up the window first.
+const REVERTS = new ethers.Interface([
+  "error MaxTransferAmountExceeded(uint256 amount, uint256 maxAmount)",
+  "error RateLimitExceeded(uint256 rateLimit, uint256 netFlow)",
+  "error DenylistedAddress(address account)",
+  "error UntrustedDomain(uint32 domain)",
+  "error EnforcedPause()",
+]);
+function revertText(e) {
+  const data = [e?.data, e?.info?.error?.data, e?.error?.data].find((d) => typeof d === "string" && d.length >= 10);
+  let x = null;
+  try { x = data && REVERTS.parseError(data); } catch { /* not one of these */ }
+  if (!x) return "";
+  const r = route(), f = (v) => `${fmtUnits(v, r.decimals)} ${r.symbol}`;
+  switch (x.name) {
+    case "MaxTransferAmountExceeded": return `The limit is ${f(x.args.maxAmount)} per transfer.`;
+    case "RateLimitExceeded": return `Circle's limit of ${f(x.args.rateLimit)} net per time window is used up. Try again after it resets` +
+      `${limits?.out ? ` at ${fmtTime(windowEnd(limits.out.window))}` : ""}. A transfer that has already left is not lost: use "Finish a pending transfer".`;
+    case "DenylistedAddress": return `Circle has blocked the address ${x.args.account}.`;
+    case "UntrustedDomain": return "Circle has switched off this route.";
+    default: return "Circle has paused this contract. A transfer that has already left is not lost, finish it later.";
+  }
+}
+
 // ---------------------------------------------------------------- route UI
 
 function showRoute() {
@@ -283,6 +567,7 @@ function showRoute() {
   for (const id of ["wrap", "quote", "approve", "send", "resume"]) setBtn(id, false);
   $("acct").textContent = "";
   $("amt").value = "";
+  limits = null; renderLimits(); refreshLimitsQuietly();
   applyButtons();
 }
 $("route").onchange = () => { if (!busy) showRoute(); };
@@ -346,7 +631,8 @@ onClick("connect", async () => {
   renderRecipients();
   const bal = await refreshBalances();
   const reserve = r.kind === "usdc" ? usdcReserve(r) : 0n;
-  $("amt").value = ethers.formatUnits(bal > reserve ? bal - reserve : 0n, r.decimals);
+  await refreshLimitsQuietly();
+  setAmount(capToLimits(r, bal > reserve ? bal - reserve : 0n), r.decimals);
   setBtn("quote", true); setBtn("resume", r.kind !== "usdt0"); setBtn("wrap", !!r.canWrap);
   setBtn("approve", false); setBtn("send", false);
   log(`Connected on ${CHAINS[r.src.chainId].name} as ${me}. ${r.kind === "usdt0" ? "USDT0" : "Circle"} contracts verified.`);
@@ -381,21 +667,23 @@ onClick("max", async () => {
   const r = route();
   await ensureChain(r.src.chainId);
   const bal = await new ethers.Contract(r.src.token, ERC20, provider).balanceOf(me);
+  await refreshLimitsQuietly();
   if (bal === 0n && r.canWrap) {
     // nothing wrapped yet: offer ETH minus a gas reserve
     const reserve = ethers.parseEther("0.012");
     const eth = await provider.getBalance(me);
-    const v = eth > reserve ? eth - reserve : 0n;
-    $("amt").value = ethers.formatEther(v);
+    const v = capToLimits(r, eth > reserve ? eth - reserve : 0n);
+    setAmount(v, 18);
     log(`MAX: ${ethers.formatEther(v)} ETH to wrap (0.012 ETH stays for gas).`);
   } else if (r.kind === "usdc") {
     const reserve = usdcReserve(r);
-    const v = bal > reserve ? bal - reserve : 0n;
-    $("amt").value = ethers.formatUnits(v, r.decimals);
+    const v = capToLimits(r, bal > reserve ? bal - reserve : 0n);
+    setAmount(v, r.decimals);
     log(`MAX: ${ethers.formatUnits(v, r.decimals)} USDC` + (reserve ? " (1 USDC stays on Arc for gas)." : "."));
   } else {
-    $("amt").value = ethers.formatUnits(bal, r.decimals);
-    log(`MAX: ${ethers.formatUnits(bal, r.decimals)} ${r.symbol}.`);
+    const v = capToLimits(r, bal);
+    setAmount(v, r.decimals);
+    log(`MAX: ${ethers.formatUnits(v, r.decimals)} ${r.symbol}.`);
   }
 });
 
@@ -424,6 +712,7 @@ onClick("quote", async () => {
   const selfMint = $("selfMint").checked;
   if (amount <= 0n) throw new Error("Enter an amount.");
   setBtn("approve", false); setBtn("send", false);
+  for (const w of await checkLimits(r, amount, to.address, fast)) log("⚠️ " + w);
   if (r.kind === "usdc") {
     await checkArcReserve(r, amount);
     const bal = await new ethers.Contract(r.src.token, ERC20, provider).balanceOf(me);
@@ -439,6 +728,10 @@ onClick("quote", async () => {
     const hundredths = BigInt(Math.ceil(feeBps * 100));
     // fast transfer: 2x headroom so a small fee change does not fall back to standard finality
     const maxFee = ((amount * hundredths + 999999n) / 1000000n) * (fast ? 2n : 1n);
+    if (maxFee >= amount) throw new Error("The amount is too small, the fee would use it up.");
+    // Arc's TokenMessengerV2 can require a minimum fee (0 today); the older ones on the other networks have no such check
+    if (r.src.chainId === 5042 && maxFee < await at(5042, TOKEN_MESSENGER_V2, GUARDS).getMinFeeAmount(amount))
+      throw new Error("The contract on Arc asks for a higher fee than Circle's API returned. Refusing to send.");
     quote = { usdc: true, maxFee };
     quotedFor = { key: $("route").value, amount, to: to.address, fast, selfMint: true };
     log(`Circle fee: at most ${ethers.formatUnits(maxFee, 6)} USDC (${fast ? "fast" : "standard"}, you sign the mint on ${CHAINS[r.dst.chainId].name}).`);
@@ -498,7 +791,12 @@ async function fetchCctpxQuote(r, amount, to, fast, selfMint) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ amount: amount.toString(), feeToken: ethers.ZeroAddress, requests }),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) {
+    const text = await res.text();
+    if (text.includes("PRE_FINALITY_INSUFFICIENT_ALLOWANCE"))
+      throw new Error(`Circle cannot send this much ${r.symbol} as a fast transfer now. Untick "Fast transfer" or send less.`);
+    throw new Error(text);
+  }
   const q = await res.json();
   let fee;
   try { fee = BigInt(q.feeTotalAmount); } catch { throw new Error("Circle returned a quote without a valid fee."); }
@@ -590,6 +888,8 @@ onClick("send", async () => {
   if (!quote || !quotedFor || quotedFor.key !== $("route").value || quotedFor.amount !== amount || quotedFor.to !== to.address || quotedFor.fast !== fast || quotedFor.selfMint !== selfMint)
     throw new Error("Get the fee for this route, amount, recipient and mode first.");
   await checkArcReserve(r, amount);
+  const warnings = await checkLimits(r, amount, to.address, fast);
+  if (warnings.length && !window.confirm(warnings.join("\n\n") + "\n\nSend anyway?")) throw new Error("Cancelled.");
   await confirmRecipient(r, to);
   if (r.kind === "usdt0") {
     // LayerZero's fee follows gas prices, so ask again right before signing
