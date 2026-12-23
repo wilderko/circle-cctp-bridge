@@ -77,6 +77,7 @@ For EURC, cirBTC and WETH you can instead untick "I sign the mint myself". Circl
   - Token and Circle contract addresses are refused as recipients.
 - **Extra confirmation for other addresses.** Before funds go to an address other than the connected wallet, the page shows the full address in a confirmation dialog. It also warns if that address is a smart contract on the destination network.
 - **One action at a time.** All buttons are locked while a transaction is pending, so a double click cannot send twice.
+- **Limit checks.** An amount above Circle's limits is refused before you sign anything, see [Transfer limits](#transfer-limits).
 - **Exact approvals.** The page never asks for an unlimited allowance.
 - **Fee guards.**
   - A Circle USDC fee above 0.2% is refused.
@@ -106,7 +107,27 @@ For EURC, cirBTC and WETH you can instead untick "I sign the mint myself". Circl
 - **EURC, cirBTC, WETH:** 0 protocol fee when you sign the mint yourself. If Circle mints for you, there is a forwarding fee in the source network's gas token. The page always shows the quote before you sign.
 - **USDT (USDT0):** no USDT0 fee, the full amount arrives. You pay LayerZero's fee in ETH on the source network with the transfer. From Ethereum it is tiny (about 0.0000003 ETH). From Optimism it pays for the delivery on Ethereum, so it follows Ethereum gas prices: about 0.0002 ETH in November 2026, about 0.0036 ETH on 3 December 2026 with Ethereum gas at 11–16 gwei. The page sends 10% more than the quote so that a gas price change does not make the transfer fail. LayerZero refunds what it does not use.
 
-Circle applies per-transfer limits, for example at most 9 cirBTC per transfer at the time of writing.
+## Transfer limits
+
+Circle's contracts limit how much can be sent. The page reads the limits live, shows them under the amount and warns while you type. **Get fee** and **Send** read them again and refuse an amount that cannot go through. MAX fills in at most what fits in one transfer.
+
+| Limit | Where it is | On 23 December 2026 |
+|---|---|---|
+| USDC per transfer | `TokenMinterV2.burnLimitsPerMessage` | 10,000,000 USDC on all four networks |
+| cirBTC per transfer | `TokenManager.maxTransferAmount` | 9 cirBTC |
+| WETH per transfer | `TokenManager.maxTransferAmount` | 500 WETH |
+| EURC per transfer | `TokenManager.maxTransferAmount` | 862,068.965517 EURC |
+| Net flow per time window (EURC, cirBTC, WETH) | `TokenManager.rateLimit`, `rateLimitWindow`, `rateLimitState` | 135 cirBTC, 2,500 WETH, 4,310,344.827586 EURC per 6 hours |
+| What Circle can still mint on the destination | `minterAllowance` of the token | changes with every mint |
+| WETH available on Ethereum | WETH balance of the TokenManager, because WETH is locked there, not burned | changes with every transfer |
+| USDC fast transfer allowance | Circle's API, not a contract | changes all the time; above it the transfer is only slower |
+
+- **The time window is shared by all users** and counted separately on each network. It is the difference between what arrived and what left, so transfers in the opposite direction free up room. The windows are fixed (00:00, 06:00, 12:00 and 18:00 UTC for 6 hours), not rolling.
+- **The destination has its own window.** If it is full, the transfer leaves but the mint fails until the window resets. The page warns about this and asks before sending. The transfer is not lost: finish it later under "Finish a pending transfer".
+- **Other checks:** paused contracts, routes that Circle has switched off, and a sender or recipient on Circle's blocklist.
+- **USDT0** reports its own limits, which the page checks when it fetches the fee.
+
+If the limits cannot be read, the page does not send.
 
 ## Contract addresses
 
@@ -118,6 +139,8 @@ The Circle contracts have the same address on Ethereum, Arc, Avalanche and Optim
 | TokenMinterV2 | `0xfd78EE919681417d192449715b2594ab58f5D002` |
 | MessageTransmitterV2 | `0x81D40F21F12A8F0E3252Bccb954D722d4c464B64` |
 | CrossChainTokenService | `0x431871229103b780868f8C6BB820cd16ECf942BC` |
+
+The page reads the limits through [Multicall3](https://www.multicall3.com) (`0xcA11bde05977b3631167028862bE2a173976CA11`), a public read helper that never touches funds.
 
 Tokens:
 
